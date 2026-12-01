@@ -95,12 +95,6 @@ function readPreloadedConfig(): unknown | null {
   }
 }
 
-type PreloadedConfigLive = {
-  signaling?: SignalingBackend;
-  relayUrls?: string[];
-  turn?: TurnConfig;
-};
-
 /**
  * Read a TURN relay config from the URL: `?turn=<url>` with optional
  * `?turnUser=` / `?turnCred=`. TURN is the fallback that makes Live work
@@ -215,20 +209,6 @@ function pickAnonymousHandle(): string {
   const letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".charAt(Math.floor(Math.random() * 26));
   const suffix = Math.floor(Math.random() * 100).toString().padStart(2, "0");
   return `Guest-${letter}${suffix}`;
-}
-
-function readConfigSignaling(config: unknown): PreloadedConfigLive | null {
-  if (!config || typeof config !== "object") return null;
-  const live = (config as Record<string, unknown>).live;
-  if (!live || typeof live !== "object") return null;
-  const out: PreloadedConfigLive = {};
-  const sig = (live as Record<string, unknown>).signaling;
-  if (sig === "nostr" || sig === "mqtt") out.signaling = sig;
-  const urls = (live as Record<string, unknown>).relayUrls;
-  if (Array.isArray(urls) && urls.every((u) => typeof u === "string")) {
-    out.relayUrls = urls as string[];
-  }
-  return out;
 }
 
 /**
