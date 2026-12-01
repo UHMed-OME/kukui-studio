@@ -37,7 +37,7 @@ export function StrawPollLive({
 }: StrawPollLiveProps) {
   const { phase, setPhase } = usePhase(room, role);
   const choiceIds = useMemo(() => config.choices.map((c) => c.id), [config.choices]);
-  const { myVote, tally, vote, clearAll, voterCount } = useStrawPoll(room, choiceIds, role);
+  const { myVote, tally, vote, clearAll, voterCount, resultsShown, setResultsShown } = useStrawPoll(room, choiceIds, role);
 
   const behaviour = config.behaviour ?? {};
   const showLiveResults = behaviour.showLiveResultsToStudents !== false;
@@ -45,7 +45,10 @@ export function StrawPollLive({
 
   const isOpen = phase === "question";
   const isRevealed = phase === "reveal" || phase === "discussion" || phase === "ended";
-  const studentSeesResults = isRevealed || (showLiveResults && myVote !== undefined);
+  // Presenter toggle controls live results; closing the poll always reveals.
+  const studentSeesResults =
+    isRevealed || (resultsShown ?? (showLiveResults && myVote !== undefined));
+  const tallyHidden = !isRevealed && resultsShown === false;
 
   if (role === "instructor") {
     return (
@@ -58,6 +61,8 @@ export function StrawPollLive({
         tally={tally}
         voterCount={voterCount}
         clearAll={clearAll}
+        tallyHidden={tallyHidden}
+        setResultsShown={setResultsShown}
         onLeave={onLeave}
       />
     );
@@ -88,6 +93,8 @@ function InstructorView({
   tally,
   voterCount,
   clearAll,
+  tallyHidden,
+  setResultsShown,
   onLeave,
 }: {
   room: LiveRoomHandle;
@@ -98,11 +105,13 @@ function InstructorView({
   tally: Tally;
   voterCount: number;
   clearAll: () => void;
+  tallyHidden: boolean;
+  setResultsShown: (shown: boolean) => void;
   onLeave: () => void;
 }) {
   const ui = config.ui ?? {};
   const openLabel = ui.openPollButton ?? "Open poll";
-  const closeLabel = ui.closePollButton ?? "Close & reveal";
+  const closeLabel = ui.closePollButton ?? "Close Poll";
   const resetLabel = ui.resetButton ?? "Reset poll";
   const studentCount = [...presence.values()].filter((p) => p.role === "student").length;
 
@@ -139,6 +148,7 @@ function InstructorView({
           <TallyBars
             choices={config.choices}
             tally={tally}
+            masked={tallyHidden}
             highlight={phase === "reveal" || phase === "discussion" || phase === "ended"}
           />
         </section>
@@ -178,6 +188,16 @@ function InstructorView({
               onClick={() => setPhase("ended")}
             >
               End activity
+            </button>
+          ) : null}
+          {phase === "lobby" || phase === "question" ? (
+            <button
+              type="button"
+              className="live-btn live-btn--ghost"
+              aria-pressed={tallyHidden}
+              onClick={() => setResultsShown(tallyHidden)}
+            >
+              {tallyHidden ? "Show results" : "Hide results"}
             </button>
           ) : null}
           {phase !== "lobby" ? (
@@ -326,18 +346,21 @@ function TallyBars({
   choices,
   tally,
   highlight,
+  masked = false,
   myVote,
 }: {
   choices: StrawPollConfig["choices"];
   tally: Tally;
   highlight: boolean;
+  /** Keep the options visible but hide counts/bars. */
+  masked?: boolean;
   myVote?: string | undefined;
 }) {
   const total = Math.max(1, tally.total);
   return (
     <ol className="kukui-sp-live__bars">
       {choices.map((choice, idx) => {
-        const count = tally.counts[choice.id] ?? 0;
+        const count = masked ? 0 : (tally.counts[choice.id] ?? 0);
         const pct = (count / total) * 100;
         const isMine = myVote === choice.id;
         return (
@@ -370,8 +393,10 @@ function TallyBars({
               </div>
             </div>
             <span className="kukui-sp-live__bar-count">
-              {count}
-              <span className="kukui-sp-live__bar-pct"> · {Math.round(pct)}%</span>
+              {masked ? "--" : count}
+              {masked ? null : (
+                <span className="kukui-sp-live__bar-pct"> · {Math.round(pct)}%</span>
+              )}
             </span>
           </li>
         );

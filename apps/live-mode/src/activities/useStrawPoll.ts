@@ -19,6 +19,8 @@ import type { LiveRoomHandle } from "@kukui/live";
  * not require changes to this data layer.
  */
 const VOTES_KEY = "straw-poll-votes";
+const SETTINGS_KEY = "straw-poll-state";
+const SHOWN_KEY = "resultsShown";
 
 export type Tally = {
   /** counts[choiceId] = vote count. */
@@ -36,7 +38,18 @@ export function useStrawPoll(
   vote(choiceId: string): void;
   clearAll(): void;
   voterCount: number;
+  /** presenter override for student visibility. undefined uses default */
+  resultsShown: boolean | undefined;
+  setResultsShown(shown: boolean): void;
 } {
+  const settingsMap = room.doc.getMap<boolean>(SETTINGS_KEY);
+  const [resultsShown, setShownState] = useState(() => readShown(settingsMap));
+  useEffect(() => {
+    const handler = () => setShownState(readShown(settingsMap));
+    settingsMap.observe(handler);
+    return () => settingsMap.unobserve(handler);
+  }, [settingsMap]);
+
   const votesMap = room.doc.getMap<string>(VOTES_KEY);
   const [snapshot, setSnapshot] = useState(() => readSnapshot(votesMap, room.participantId));
 
@@ -69,7 +82,13 @@ export function useStrawPoll(
     if (role !== "instructor") return;
     room.doc.transact(() => {
       votesMap.clear();
+      settingsMap.delete(SHOWN_KEY);
     });
+  };
+
+  const setResultsShown = (shown: boolean) => {
+    if (role !== "instructor") return; // same advisory guard as clearAll
+    settingsMap.set(SHOWN_KEY, shown);
   };
 
   return {
@@ -78,7 +97,14 @@ export function useStrawPoll(
     vote,
     clearAll,
     voterCount: snapshot.values.length,
+    resultsShown,
+    setResultsShown,
   };
+}
+
+function readShown(m: Y.Map<boolean>): boolean | undefined {
+  const v = m.get(SHOWN_KEY);
+  return typeof v === "boolean" ? v : undefined;
 }
 
 function readSnapshot(
