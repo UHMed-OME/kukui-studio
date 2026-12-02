@@ -4,15 +4,15 @@
 ## 1. Overview
 
 Infinite Scroll is a discussion board activity for Kukui Studio
-that allows students to create posts, reply to existing posts,
-and participate in shared discussions in real time.
+that allows learners to create posts, reply to existing posts,
+like posts, and participate in shared discussions in real time.
 
-The activity uses cursor based pagination and automatically
+The activity uses cursor-based pagination and automatically
 retrieves additional posts as learners scroll through the feed.
 
 The activity uses Firebase Authentication and Cloud Firestore to
-authenticate users, store posts, and synchronize content across
-multiple activity instances in real time.
+authenticate users, store posts, replies, and likes, and synchronize
+content across multiple activity instances in real time.
 
 This guide explains how to create and configure a Firebase project
 for use with the Infinite Scroll activity.
@@ -224,6 +224,23 @@ service cloud.firestore {
         allow delete: if request.auth != null
           && resource.data.authorId == request.auth.uid;
       }
+      
+      match /likes/{userId} {
+        allow read: if request.auth != null;
+
+        allow create: if request.auth != null
+          && request.auth.uid == userId
+          && exists(/databases/$(database)/documents/posts/$(postId))
+          && get(/databases/$(database)/documents/posts/$(postId)).data
+          .get('deleted', false) == false
+          && request.resource.data.keys().hasOnly(['createdAt'])
+          && request.resource.data.createdAt == request.time;
+          
+        allow update: if false;
+        
+        allow delete: if request.auth != null
+          && request.auth.uid == userId;
+      }
     }
   }
 }
@@ -231,40 +248,75 @@ service cloud.firestore {
 
 Make sure to publish the rules after making the changes.
 
+### Post Permissions
+
 These rules allow authenticated users to:
 
 - Read posts.
 - Create posts containing valid text.
 - Create posts using their own Firebase UID.
 - Create posts using a server-generated timestamp.
+- Soft-delete their own posts.
 
 The rules prevent users from:
 
 - Creating posts without authentication.
 - Creating posts under another user's UID.
-- Creating posts exceeding the character limit.
-- Editing or deleting existing posts.
-
-These rules are intended for prototype testing only.
-Any anonymously authenticated user of the Firebase project
-can access the shared feed.
-
-For an existing Firebase project, integrate these rules with
-its existing security rules rather than replacing unrelated rules.
+- Creating posts exceeding the 2,000-character limit.
+- Editing existing posts.
+- Deleting posts belonging to another user.
+- Permanently deleting post documents.
+- Restoring deleted posts.
 
 ### Reply Permissions
 
 Replies are stored in a subcollection belonging to an existing post.
 
-Authenticated users can read and create replies. The security rules
-verify that the parent post exists before allowing a reply to be
-created.
+Authenticated users can read replies and create replies on active
+posts. The security rules verify that the parent post exists and
+has not been deleted before allowing a reply to be created.
 
 Replies follow the same validation requirements as posts, including
 a 2,000-character limit, authenticated author ID, and server-generated
 creation timestamp.
 
-Editing and deleting replies are currently prohibited.
+Learners can permanently delete their own replies but cannot
+delete replies belonging to another user.
+
+Editing existing replies is not supported.
+
+### Like Permissions
+
+Likes are stored in a subcollection belonging to an existing post.
+
+Authenticated users can read likes, create their own likes,
+and remove their own likes.
+
+The document ID of each like must match the authenticated
+user's Firebase UID. This prevents users from creating likes
+on behalf of another UID or maintaining multiple like documents
+under the same UID for a single post.
+
+The security rules also verify that:
+
+- The parent post exists.
+- The parent post has not been deleted when creating a like.
+- Like documents contain only the required createdAt field.
+- The creation timestamp matches the server timestamp.
+- Users cannot update existing like documents.
+- Users cannot remove likes belonging to another user.
+
+### Security Considerations
+
+These rules are intended for prototype testing only.
+Any anonymously authenticated user of the Firebase project
+can access the shared feed.
+
+Anonymous authentication does not verify learner identity,
+institutional affiliation, or course enrollment.
+
+For an existing Firebase project, integrate these rules with
+its existing security rules rather than replacing unrelated rules.
 
 ## 8. Database Structure and Naming Conventions
 
@@ -273,6 +325,9 @@ Editing and deleting replies are currently prohibited.
 The activity currently uses a top-level Firestore collection
 named `posts`.
 
+Each post may contain two subcollections named `replies`
+and `likes`.
+
 ```text
 (default)
 └── posts
@@ -280,10 +335,15 @@ named `posts`.
         ├── text
         ├── authorId
         ├── createdAt
-        └── replies
-            └── {replyId}
-                ├── text
-                ├── authorId
+        ├── deleted (optional)
+        ├── deletedAt (optional)
+        ├── replies
+        │   └── {replyId}
+        │       ├── text
+        │       ├── authorId
+        │       └── createdAt
+        └── likes
+            └── {userId}
                 └── createdAt
 ```
 
@@ -294,12 +354,32 @@ named `posts`.
 | text | string | Text content of the post. |
 | authorId | string | Firebase UID of the post author. |
 | createdAt | timestamp | Server-generated creation timestamp. |
+| deleted | boolean (optional) | Indicates whether the post has been soft-deleted. |
+| deletedAt | timestamp (optional) | Server-generated deletion timestamp. |
+
+### Example Post Document
+
+```text
+Collection: posts
+Document ID: Automatically generated
+
+text: "What did everyone think about today's discussion?"
+authorId: "exampleFirebaseUserId"
+createdAt: Firestore Timestamp
+```
 
 ### Reply Documents
 
 Each post may contain a subcollection named `replies`.
 
-Reply documents use the same fields and data types as post documents.
+Reply documents contain the following fields:
+
+| Field | Data Type | Description |
+| --- | --- | --- |
+| text | string | Text content of the reply. |
+| authorId | string | Firebase UID of the reply author. |
+| createdAt | timestamp | Server-generated creation timestamp. |
+
 Both post IDs and reply IDs are automatically generated by Firestore.
 
 The document path follows this convention:
@@ -312,24 +392,112 @@ relationship is represented by the document path.
 Reply subcollections are automatically created when the first
 reply is submitted.
 
-### Reply Retrieval and Ordering
+### Reply Functionality
 
-Replies are retrieved in ascending order by `createdAt`, allowing
-conversations to be displayed from oldest to newest.
+Each active post provides two reply controls:
 
-A real-time Firestore listener is established when a learner expands
-a post's reply section. The listener is removed when the section
-is collapsed or the component is unmounted.
+- **Reply:** Opens the reply composer without displaying
+  existing replies.
+- **Show Replies:** Expands the conversation and displays
+  existing replies alongside the reply composer.
 
-This reduces unnecessary database reads and active listeners.
+After successfully submitting a reply through either method,
+the full conversation is displayed so that the learner can
+immediately view their newly submitted reply.
+
+Existing replies are retrieved in ascending order by
+`createdAt`, with the oldest replies displayed first.
+
+A real-time Firestore listener is established when a learner
+expands the conversation. The listener is removed when the
+conversation is collapsed or the component is unmounted.
+
+Opening the standalone reply composer does not retrieve
+existing replies, reducing unnecessary database reads
+and active listeners.
+
+Deleted posts retain the Show Replies button but do not
+allow new replies to be submitted.
 
 The activity currently supports one level of replies.
 Nested replies are not supported.
+
+### Like Documents
+
+Each post may contain a subcollection named `likes`.
+
+Like documents contain the following field:
+
+| Field | Data Type | Description |
+| --- | --- | --- |
+| createdAt | timestamp | Server-generated creation timestamp. |
+
+Unlike posts and replies, like documents use the authenticated
+Firebase user's UID as their document ID.
+
+The document path follows this convention:
+
+`posts/{postId}/likes/{userId}`
+
+This ensures that each authenticated UID can maintain only
+one like per post.
+
+Liking a post creates a document in its likes subcollection.
+Unliking a post deletes the corresponding document.
+
+The total number of documents in the subcollection represents
+the post's like count. A separate counter field is not required.
+
+Like subcollections are automatically created when the first
+like is submitted.
+
+### Like Functionality
+
+Learners can like or unlike active posts using the Like button.
+
+The activity displays the total number of likes and indicates
+whether the current user has liked the post.
+
+Each loaded active post uses a real-time Firestore listener
+to synchronize its like count and the current user's liked
+state.
+
+The liked state is determined by checking whether the likes
+subcollection contains a document matching the authenticated
+user's UID.
+
+A loading lock prevents overlapping like and unlike requests
+caused by rapid button clicks.
+
+The liked state is represented by bold text and a filled
+thumbs-up icon. The unliked state uses regular text and an
+outlined thumbs-up icon.
+
+Deleted posts do not display the Like button.
+
+Likes are currently supported on posts but not on replies.
+
+### Activity Icons
+
+The Like and Reply icons are implemented using custom inline
+SVGs in `Icons.tsx`.
+
+The Like icon uses a thumbs-up design with outlined and filled
+variants. The Reply icon uses an outlined speech bubble design.
+
+The icons use `currentColor` to adapt to the activity's light
+and dark themes.
+
+No external icon library or third-party icon assets are
+required.
 
 ### Post Retrieval and Pagination
 
 Posts are retrieved in descending order by `createdAt`, with
 the newest posts displayed first.
+
+Documents without a `createdAt` field will not be returned by
+the current ordered query.
 
 The activity initially retrieves up to 10 posts. Additional
 posts are retrieved in batches of 10 using Firestore's
@@ -354,40 +522,10 @@ A Load More button is also provided as a manual and
 accessible alternative.
 
 A loading lock prevents overlapping pagination requests.
+The lock remains active until the expanded real-time listener
+receives a confirmed server snapshot.
+
 Automatic retrieval stops when the end of the feed is reached.
-
-### Example Post Document
-
-```text
-Collection: posts
-Document ID: Automatically generated
-
-text: "What did everyone think about today's discussion?"
-authorId: "exampleFirebaseUserId"
-createdAt: Firestore Timestamp
-```
-
-### Naming Conventions
-
-- Collection names use lowercase plural nouns (e.g., `posts`).
-- Document IDs are automatically generated by Firestore.
-- Document field names use camelCase (e.g., `authorId`).
-- User identifiers are obtained from Firebase Authentication.
-- Creation timestamps are generated using `serverTimestamp()`.
-
-Collection and field names are case-sensitive and must match
-the names used in the activity's source code and security rules.
-
-The `posts` collection is automatically created when the first
-post is submitted.
-
-### Post Ordering
-
-Posts are retrieved in descending order by `createdAt`, allowing
-the newest posts to appear at the top of the feed.
-
-Documents without a `createdAt` field will not be returned by
-the current ordered query.
 
 ### Post and Reply Deletion
 
@@ -401,12 +539,35 @@ timestamp is recorded.
 Existing replies remain accessible, but new replies cannot
 be submitted to deleted posts.
 
+Existing like documents are retained when a post is
+soft-deleted, but the Like button is no longer displayed
+and new likes cannot be created.
+
 Replies use hard deletion because they do not contain
 nested reply subcollections.
 
 Ownership is enforced through Firestore security rules
-using the authenticated user's UID. Editing and restoring
-deleted posts are not supported.
+using the authenticated user's UID.
+
+Editing and restoring deleted posts are not supported.
+
+### Naming Conventions
+
+- Collection names use lowercase plural nouns
+  (e.g., `posts`, `replies`, and `likes`).
+- Post and reply document IDs are automatically generated
+  by Firestore.
+- Like document IDs use the authenticated user's Firebase UID.
+- Document field names use camelCase (e.g., `authorId`).
+- User identifiers are obtained from Firebase Authentication.
+- Creation and deletion timestamps are generated using
+  `serverTimestamp()`.
+
+Collection and field names are case-sensitive and must match
+the names used in the activity's source code and security rules.
+
+Collections and subcollections are automatically created when
+their first documents are submitted.
 
 ## 9. Content Security Policy and SCORM Integration
 
@@ -509,6 +670,36 @@ Firebase authentication session.
 - [ ] Author labels correctly distinguish users.
 - [ ] Reply documents appear in the correct Firestore subcollection.
 
+### Reply Interface Testing
+
+- [ ] Reply and Show Replies appear on active posts.
+- [ ] Clicking Reply displays only the reply composer.
+- [ ] Clicking Cancel Reply closes the standalone composer.
+- [ ] Clicking Show Replies displays existing replies and
+      the reply composer.
+- [ ] Switching between reply controls works correctly.
+- [ ] Successfully submitting through Reply automatically
+      expands the conversation.
+- [ ] Submitting through Show Replies keeps the conversation
+      expanded.
+- [ ] Newly submitted replies appear in real time.
+- [ ] Failed submissions preserve the composer and display
+      an error message.
+- [ ] Deleted posts only provide the Show Replies option.
+
+### Deletion Testing
+
+- [ ] Learners can delete their own posts.
+- [ ] Learners cannot delete posts belonging to another user.
+- [ ] Deleted posts display a deletion placeholder.
+- [ ] Existing replies remain accessible on deleted posts.
+- [ ] New replies cannot be submitted to deleted posts.
+- [ ] Learners can delete their own replies.
+- [ ] Learners cannot delete replies belonging to another user.
+- [ ] Post documents remain in Firestore after soft deletion.
+- [ ] Deleted reply documents are removed from Firestore.
+- [ ] Deletion synchronizes across separate browser sessions.
+
 ### Infinite Scrolling Testing
 
 - [ ] The initial query retrieves up to 10 posts.
@@ -523,7 +714,45 @@ Firebase authentication session.
 - [ ] Retrieval stops when the end of the feed is reached.
 - [ ] Refreshing the activity resets pagination.
 
-### Lamaku Testing
+### Likes Testing
+
+- [ ] Posts without likes display Like (0).
+- [ ] Liking creates a document using the authenticated user's UID.
+- [ ] The liked state displays a filled icon and bold text.
+- [ ] Unliking removes the corresponding document.
+- [ ] Refreshing preserves the user's liked state.
+- [ ] Separate browser sessions can like posts independently.
+- [ ] Like counts synchronize in real time across sessions.
+- [ ] Rapid clicking does not create duplicate likes.
+- [ ] Likes function on posts loaded through pagination.
+- [ ] Deleted posts do not display the Like button.
+- [ ] Reply functionality remains unaffected.
+- [ ] Like and Reply icons display correctly in light and dark themes.
+
+### Firestore Security Testing
+
+Use the Firebase Rules Playground or Firebase Emulator
+to verify that security restrictions are enforced independently
+of the activity's user interface.
+
+- [ ] Unauthenticated users cannot read or write discussion data.
+- [ ] Users cannot create posts or replies under another user's UID.
+- [ ] Posts and replies exceeding the character limit are rejected.
+- [ ] Invalid or unexpected document fields are rejected.
+- [ ] Users cannot delete posts or replies belonging to another user.
+- [ ] Deleted posts cannot be restored by learners.
+- [ ] New replies cannot be created on deleted or nonexistent posts.
+- [ ] Users can create likes under their own UID.
+- [ ] Users cannot create likes under another user's UID.
+- [ ] Users can remove their own likes.
+- [ ] Users cannot remove another user's likes.
+- [ ] Existing like documents cannot be updated.
+- [ ] New likes cannot be created on deleted or nonexistent posts.
+
+The Firebase Emulator may be required to accurately test
+operations involving server-generated timestamps.
+
+### Lamakū Testing
 
 After exporting and uploading the SCORM package, verify that:
 
@@ -532,6 +761,14 @@ After exporting and uploading the SCORM package, verify that:
 - [ ] New posts can be submitted.
 - [ ] Posts synchronize between activity instances.
 - [ ] Posts persist after closing and reopening the activity.
+- [ ] Reply and Show Replies controls function correctly.
+- [ ] Replies synchronize between activity instances.
+- [ ] Post and reply deletion function correctly.
+- [ ] Automatic infinite scrolling functions within the SCORM iframe.
+- [ ] The manual Load More button functions correctly.
+- [ ] Learners can like and unlike posts.
+- [ ] Like counts synchronize between activity instances.
+- [ ] Icons display correctly.
 - [ ] No Firebase-related Content Security Policy errors occur.
 
 ### Troubleshooting
@@ -543,41 +780,73 @@ After exporting and uploading the SCORM package, verify that:
 | Missing or insufficient permissions | Firestore security rules or authentication issues. |
 | Posts are stored but not displayed | Incorrect collection name, field name, or missing createdAt field. |
 | Multiple tabs display the same user | Shared browser authentication session. |
+| Replies cannot be submitted | The parent post has been deleted or the reply violates security rules. |
+| Likes cannot be submitted | Missing likes security rules, authentication issues, or a deleted parent post. |
+| Automatic scrolling does not retrieve more posts | IntersectionObserver behavior or viewport restrictions within the embedded activity. |
+| Like counts do not synchronize | Firestore listener, network connectivity, or security rule issues. |
 
 ## 11. Current Limitations
 
 Infinite Scroll is currently a proof-of-concept activity.
+
+### Configuration and Authentication
 
 - Firebase configuration is hardcoded in the source code.
 - All activity instances connected to the same project and
   collection share a single discussion feed.
 - Anonymous authentication does not verify learner enrollment
   or institutional identity.
-- Secure class specific data isolation is not implemented.
-- Replies are limited to a single level of conversation.
-- Reply counts are not displayed.
-- Deleted post documents remain in Firestore to preserve
-  their associated conversations.
+- Secure class-specific data isolation is not implemented.
 - Content ownership is tied to the anonymous Firebase
   authentication UID rather than a verified LMS identity.
-- Editing and reactions are not implemented.
-- Replies are retrieved without pagination.
-- The post pagination size is currently hardcoded to 10.
-- Expanding the real-time listener may result in previously
-  loaded documents being read again, increasing Firestore
-  read usage.
-- Reply retrieval does not currently support pagination.
-- Automatic infinite scrolling within the Lamakū SCORM
-  environment requires further testing.
+- Clearing browser authentication data may result in the
+  learner receiving a new anonymous UID.
+
+### Activity Functionality
+
+- Replies are limited to a single level of conversation.
+- Reply counts are not displayed.
+- Likes are supported on posts but not on replies.
+- Additional reaction types are not supported.
+- Editing posts and replies is not supported.
+- Restoring deleted posts is not supported.
+- Deleted post documents remain in Firestore to preserve
+  their associated conversations.
+- Like documents are retained when their parent post is
+  soft-deleted.
 - Image and video attachments are not supported.
-- Rate limiting and content moderation are not implemented.
+
+### Performance and Scalability
+
+- The post pagination size is currently hardcoded to 10.
+- Reply retrieval does not currently support pagination.
+- Expanding the real-time post listener may result in
+  previously loaded documents being read again, increasing
+  Firestore read usage.
+- Each loaded active post maintains a separate real-time
+  listener for its likes subcollection.
+- Like counts are calculated from retrieved like documents
+  rather than a dedicated aggregate counter.
+- The number of active listeners and document reads may
+  increase significantly as the activity scales.
 - Firebase usage is subject to project quotas and billing limits.
+
+### Security and Deployment
+
+- Rate limiting and content moderation are not implemented.
+- Like ownership is based on anonymous Firebase UIDs rather
+  than verified learner identities.
+- Authenticated users can read the anonymous UIDs stored
+  in the likes subcollections.
+- Automatic infinite scrolling and the latest discussion
+  board features within the Lamakū SCORM environment
+  require further testing.
 
 The prototype should only be used with non-sensitive test data.
 
 Production deployment would require appropriate authentication,
 authorization, data governance, moderation, billing management,
-and institutional approval.
+performance optimization, and institutional approval.
 
 ## References
 
