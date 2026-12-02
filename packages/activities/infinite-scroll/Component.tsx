@@ -1,13 +1,14 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, useRef, useCallback } from "react";
 import type { InfiniteScrollConfig } from "@kukui/schemas";
 import type { ActivityProps } from "@kukui/core/types";
 import { ActivityHeader } from "@kukui/core";
-import { collection, onSnapshot, addDoc, query, orderBy, serverTimestamp, doc, updateDoc, type Timestamp } from "firebase/firestore";
+import { collection, onSnapshot, addDoc, query, orderBy, serverTimestamp, doc, updateDoc, limit, endAt, type Timestamp, startAfter, getDocsFromServer, type QueryDocumentSnapshot, type DocumentData } from "firebase/firestore";
 import { db, auth, authenticate } from "./firebase.js";
 import "./Component.css";
 import { Replies } from "./Replies.js";
 
 const postsRef = collection(db, "posts");
+const PAGE_SIZE = 10;
 
 type Posts = {
   id: string;
@@ -24,12 +25,22 @@ export function Component({
 }: ActivityProps<InfiniteScrollConfig>) {
   const headingId = useId();
 
+  const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMore, setHasMore] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [feedBoundary, setFeedBoundary] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+
   const [posts, setPosts] = useState<Posts[]>([]);
   const [postText, setPostText] = useState("");
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [deletingPostId, setDeletingPostId] = useState<string | null>(null);
+
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const loadingMoreRef = useRef(false);
+  const pendingBoundaryRef = useRef<string | null>(null);
 
   useEffect(() => {
     let unsubscribe: (() => void) | undefined;
@@ -41,10 +52,17 @@ export function Component({
 
         if (cancelled) return;
 
-        const postsQuery = query(
-          postsRef,
-          orderBy("createdAt", "desc")
-        );
+        const postsQuery = feedBoundary
+        ? query(
+            postsRef,
+            orderBy("createdAt", "desc"),
+            endAt(feedBoundary)
+          )
+        : query(
+            postsRef,
+            orderBy("createdAt", "desc"),
+            limit(PAGE_SIZE)
+          );
 
         unsubscribe = onSnapshot(
           postsQuery,
@@ -60,12 +78,35 @@ export function Component({
             }));
 
             setPosts(retrievedPosts);
+            if (
+              pendingBoundaryRef.current !== null &&
+              feedBoundary?.id === pendingBoundaryRef.current &&
+              !snapshot.metadata.fromCache &&
+              !snapshot.metadata.hasPendingWrites
+            ) {
+              pendingBoundaryRef.current = null;
+              loadingMoreRef.current = false;
+              setLoadingMore(false);
+            }
+            if (!feedBoundary && !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+              const last = snapshot.docs[snapshot.docs.length - 1];
+
+              setLastDoc(last ?? null);
+              setHasMore(snapshot.docs.length === PAGE_SIZE);
+
+              if (last) {
+                setFeedBoundary(last);
+              }
+            }
             setConnected(!snapshot.metadata.fromCache);
             setError("");
           },
           (err) => {
             setConnected(false);
             setError(err.message);
+            pendingBoundaryRef.current = null;
+            loadingMoreRef.current = false;
+            setLoadingMore(false);
           }
         );
       } catch (err) {
@@ -83,7 +124,7 @@ export function Component({
       cancelled = true;
       unsubscribe?.();
     };
-  }, []);
+  }, [feedBoundary]);
 
   async function submitPost() {
     const text = postText.trim();
@@ -142,6 +183,83 @@ export function Component({
       setDeletingPostId(null);
     }
   }
+
+  const loadMore = useCallback(async () => {
+    if (
+      !lastDoc ||
+      !hasMore ||
+      loadingMoreRef.current ||
+      !connected
+    ) return;
+
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setError("");
+
+    try {
+      const nextQuery = query(
+        postsRef,
+        orderBy("createdAt", "desc"),
+        startAfter(lastDoc),
+        limit(PAGE_SIZE)
+      );
+
+      const snapshot = await getDocsFromServer(nextQuery);
+
+      const last = snapshot.docs[snapshot.docs.length - 1];
+
+      if (last) {
+        pendingBoundaryRef.current = last.id;
+
+        setLastDoc(last);
+        setFeedBoundary(last);
+      } else {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+
+      setHasMore(snapshot.docs.length === PAGE_SIZE);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+
+      pendingBoundaryRef.current = null;
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [lastDoc, hasMore, connected]);
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+
+    if (
+      !sentinel ||
+      !hasMore ||
+      !connected ||
+      !lastDoc ||
+      loadingMore ||
+      error ||
+      typeof IntersectionObserver === "undefined"
+    ) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          void loadMore();
+        }
+      },
+      {
+        root: null,
+        rootMargin: "0px 0px 200px 0px",
+        threshold: 0,
+      }
+    );
+
+    observer.observe(sentinel);
+
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasMore, connected, lastDoc, loadingMore, error, loadMore]);
 
   return (
     <div className="kukui-is">
@@ -242,6 +360,33 @@ export function Component({
             </article>
           ))}
         </div>
+
+        {connected && posts.length > 0 && (
+          <div className="kukui-is__pagination">
+            {hasMore ? (
+              <>
+                <div
+                  ref={sentinelRef}
+                  className="kukui-is__sentinel"
+                  aria-hidden="true"
+                />
+
+                <button
+                  type="button"
+                  className="kukui-is__button"
+                  disabled={loadingMore || !lastDoc}
+                  onClick={loadMore}
+                >
+                  {loadingMore ? "Loading..." : "Load More"}
+                </button>
+              </>
+            ) : (
+              <p role="status">
+                You've reached the end of the feed.
+              </p>
+            )}
+          </div>
+        )}
 
       </article>
     </div>

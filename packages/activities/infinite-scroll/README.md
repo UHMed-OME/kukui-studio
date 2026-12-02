@@ -3,9 +3,12 @@
 
 ## 1. Overview
 
-Infinite Scroll is a discussion board activity for Kukui Studio that
-allows students to create posts, reply to existing posts, and
-participate in shared discussions in real time.
+Infinite Scroll is a discussion board activity for Kukui Studio
+that allows students to create posts, reply to existing posts,
+and participate in shared discussions in real time.
+
+The activity uses cursor based pagination and automatically
+retrieves additional posts as learners scroll through the feed.
 
 The activity uses Firebase Authentication and Cloud Firestore to
 authenticate users, store posts, and synchronize content across
@@ -323,6 +326,36 @@ This reduces unnecessary database reads and active listeners.
 The activity currently supports one level of replies.
 Nested replies are not supported.
 
+### Post Retrieval and Pagination
+
+Posts are retrieved in descending order by `createdAt`, with
+the newest posts displayed first.
+
+The activity initially retrieves up to 10 posts. Additional
+posts are retrieved in batches of 10 using Firestore's
+cursor-based pagination.
+
+The following Firestore functions are used:
+
+- `limit()` restricts the number of documents retrieved.
+- `startAfter()` retrieves documents after the pagination cursor.
+- `endAt()` establishes the boundary of the real-time listener.
+- `onSnapshot()` keeps loaded posts synchronized in real time.
+
+The real-time listener expands as additional pages are loaded.
+This allows new posts and post deletions to appear without
+removing previously loaded posts.
+
+The browser's IntersectionObserver API detects when the
+learner approaches the bottom of the feed and automatically
+triggers the retrieval of additional posts.
+
+A Load More button is also provided as a manual and
+accessible alternative.
+
+A loading lock prevents overlapping pagination requests.
+Automatic retrieval stops when the end of the feed is reached.
+
 ### Example Post Document
 
 ```text
@@ -476,6 +509,20 @@ Firebase authentication session.
 - [ ] Author labels correctly distinguish users.
 - [ ] Reply documents appear in the correct Firestore subcollection.
 
+### Infinite Scrolling Testing
+
+- [ ] The initial query retrieves up to 10 posts.
+- [ ] Posts are displayed from newest to oldest.
+- [ ] Scrolling near the bottom automatically loads more posts.
+- [ ] The manual Load More button functions correctly.
+- [ ] Previously loaded posts remain visible.
+- [ ] Duplicate posts do not appear.
+- [ ] Rapid scrolling does not trigger overlapping pagination requests.
+- [ ] New posts continue appearing in real time.
+- [ ] Deletion and replies function on older loaded posts.
+- [ ] Retrieval stops when the end of the feed is reached.
+- [ ] Refreshing the activity resets pagination.
+
 ### Lamaku Testing
 
 After exporting and uploading the SCORM package, verify that:
@@ -509,8 +556,19 @@ Infinite Scroll is currently a proof-of-concept activity.
 - Secure class specific data isolation is not implemented.
 - Replies are limited to a single level of conversation.
 - Reply counts are not displayed.
-- Editing, deletion, and reactions are not implemented.
+- Deleted post documents remain in Firestore to preserve
+  their associated conversations.
+- Content ownership is tied to the anonymous Firebase
+  authentication UID rather than a verified LMS identity.
+- Editing and reactions are not implemented.
 - Replies are retrieved without pagination.
+- The post pagination size is currently hardcoded to 10.
+- Expanding the real-time listener may result in previously
+  loaded documents being read again, increasing Firestore
+  read usage.
+- Reply retrieval does not currently support pagination.
+- Automatic infinite scrolling within the Lamakū SCORM
+  environment requires further testing.
 - Image and video attachments are not supported.
 - Rate limiting and content moderation are not implemented.
 - Firebase usage is subject to project quotas and billing limits.

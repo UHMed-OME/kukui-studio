@@ -184,3 +184,24 @@
   opacity: 0.75;
   margin: 0;
 }
+
+.kukui-is__pagination {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-top: 1rem;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.kukui-is__pagination p {
+  font-size: 0.875rem;
+  opacity: 0.75;
+  text-align: center;
+}
+
+.kukui-is__sentinel {
+  width: 100%;
+  height: 1px;
+  pointer-events: none;
+}
